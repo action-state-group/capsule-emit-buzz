@@ -27,8 +27,8 @@ own name or any parent directory is a symbolic link, or that resolves outside
 the root, is skipped and never opened. The root is untrusted content on a fork
 run, and a link could otherwise point the scanner at a file outside it.
 
-Output redaction: unless ``NEUTRALITY_REVEAL`` is truthy, a failing run prints
-one constant verdict: no term, path, line or count. CI never sets it, on any
+Output redaction: unless ``NEUTRALITY_REVEAL`` is truthy, a run that finds a term
+prints one constant verdict: no term, path, line or count. CI never sets it, on any
 event, because the build logs are public. Set it only for a local run.
 
 Usage: python .github/neutrality_scan.py [ROOT=.]
@@ -539,22 +539,27 @@ def _run_self_tests() -> None:
     workflow = Path(__file__).resolve().parent / "workflows" / "neutrality.yml"
     text = workflow.read_text(encoding="utf-8")
     run_line = 'run: python .github/neutrality_scan.py "$SCAN_ROOT"'
-    scan_steps = [step for step in text.split("\n      - ") if run_line in step]
+
+    def live(block: str) -> list[str]:
+        return [s for s in map(str.strip, block.splitlines()) if not s.startswith("#")]
+
+    scan_steps = [s for s in map(live, text.split("\n      - ")) if run_line in s]
+    prefix = "NEUTRALITY_REVEAL:"
+    in_step = [s for step in scan_steps for s in step if s.startswith(prefix)]
     # Every non-comment line naming the variable, so no other spelling can override it.
-    settings = [
-        line.strip()
-        for line in text.splitlines()
-        if "NEUTRALITY_REVEAL" in line and not line.lstrip().startswith("#")
-    ]
-    if settings != ['NEUTRALITY_REVEAL: "false"']:
-        errors.append(f'CI-setting test failed: expected one NEUTRALITY_REVEAL: "false", got {settings!r}')
-    if len(scan_steps) != 1 or 'NEUTRALITY_REVEAL: "false"' not in scan_steps[0]:
-        errors.append("CI-setting test failed: the scan step does not set it")
+    anywhere = [s for s in live(text) if "NEUTRALITY_REVEAL" in s]
+    if len(scan_steps) != 1 or in_step != [f'{prefix} "false"'] or anywhere != in_step:
+        errors.append(
+            f'CI-setting test failed: the scan step alone must set {prefix} "false", '
+            f"got {in_step!r} in the step and {anywhere!r} in the file"
+        )
+    # What the scan below runs with: the step's own value.
+    ci_reveal = in_step[0].removeprefix(prefix).strip().strip('"') if in_step else ""
     saved = {k: os.environ.get(k) for k in ("NEUTRALITY_REVEAL", "NEUTRALITY_TERMS")}
     try:
         with tempfile.TemporaryDirectory() as td:
             (Path(td) / f"{secret_term}.md").write_text(f"{secret_term}\n", encoding="utf-8")
-            os.environ["NEUTRALITY_REVEAL"] = "false"
+            os.environ["NEUTRALITY_REVEAL"] = ci_reveal
             for terms, expected in (
                 ({"substring": [secret_term]}, (1, WITHHELD_VERDICT + "\n", "")),
                 (
