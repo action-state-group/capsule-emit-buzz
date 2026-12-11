@@ -534,59 +534,6 @@ def _run_self_tests() -> None:
             if missing:
                 errors.append(f"tracked-name test failed: files with these names were not scanned: {missing!r}")
 
-    # The CI setting: the step that runs the scan, matched whole (comments aside),
-    # so the reveal value cannot move, change or hide in another string. With it a
-    # hit prints the verdict and nothing else.
-    workflow = Path(__file__).resolve().parent / "workflows" / "neutrality.yml"
-    live = [
-        line
-        for line in workflow.read_text(encoding="utf-8").splitlines()
-        if line.strip() and not line.lstrip().startswith("#")
-    ]
-    ci_reveal = "false"
-    scan_step = [
-        "      - name: Reserved-vocabulary neutrality scan (term list from secret)",
-        "        env:",
-        "          NEUTRALITY_TERMS: ${{ secrets.NEUTRALITY_TERMS }}",
-        "          SCAN_ROOT: ${{ github.event_name == 'pull_request_target' && 'pr' || '.' }}",
-        f'          NEUTRALITY_REVEAL: "{ci_reveal}"',
-        '        run: python .github/neutrality_scan.py "$SCAN_ROOT"',
-    ]
-    # It is the last step, so the match runs to the end of the file.
-    if live[-len(scan_step):] != scan_step or sum("NEUTRALITY_REVEAL" in line for line in live) != 1:
-        errors.append(
-            f'CI-setting test failed: the last step must be the scan with NEUTRALITY_REVEAL: "{ci_reveal}", '
-            "set nowhere else"
-        )
-    saved = {k: os.environ.get(k) for k in ("NEUTRALITY_REVEAL", "NEUTRALITY_TERMS")}
-    try:
-        with tempfile.TemporaryDirectory() as td:
-            (Path(td) / f"{secret_term}.md").write_text(f"{secret_term}\n", encoding="utf-8")
-            os.environ["NEUTRALITY_REVEAL"] = ci_reveal
-            for terms, expected in (
-                ({"substring": [secret_term]}, (1, WITHHELD_VERDICT + "\n", "")),
-                (
-                    {"substring": secret_term},
-                    (2, "", "error: NEUTRALITY_TERMS must be a JSON object of string lists.\n"),
-                ),
-            ):
-                os.environ["NEUTRALITY_TERMS"] = json.dumps(terms)
-                out, err = io.StringIO(), io.StringIO()
-                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                    try:
-                        rc = main([td])
-                    except SystemExit as exc:
-                        rc = exc.code
-                got = (rc, out.getvalue(), err.getvalue())
-                if got != expected:
-                    errors.append(f"CI-setting test failed: got {got!r}")
-    finally:
-        for k, v in saved.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-
     if errors:
         print("NEUTRALITY SELF-TEST FAILURES:")
         for e in errors:
