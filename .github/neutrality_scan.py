@@ -27,15 +27,13 @@ own name or any parent directory is a symbolic link, or that resolves outside
 the root, is skipped and never opened. The root is untrusted content on a fork
 run, and a link could otherwise point the scanner at a file outside it.
 
-Output redaction: matched terms are NOT printed unless ``NEUTRALITY_REVEAL`` is
-set to a truthy value. Without it, a failing run prints one constant verdict:
-no term, path, line or count. Set it only on trusted runs (same-repo events);
-leaving it unset on runs reachable from a fork is what stops the reserved list
-leaking through the build log.
+Output redaction: unless ``NEUTRALITY_REVEAL`` is truthy, a failing run prints
+one constant verdict: no term, path, line or count. CI never sets it, on any
+event, because the build logs are public. Set it only for a local run.
 
 Usage: python .github/neutrality_scan.py [ROOT=.]
        python .github/neutrality_scan.py --self-test
-Exit 0 = clean; 1 = reserved vocabulary found (file:line only on a trusted run); 2 = misconfig.
+Exit 0 = clean; 1 = reserved vocabulary found; 2 = misconfig.
 """
 from __future__ import annotations
 
@@ -53,6 +51,11 @@ from pathlib import Path
 SCAN_SUFFIXES = (
     ".html", ".py", ".go", ".rs", ".md", ".rst", ".txt", ".xml", ".toml",
     ".cfg", ".yml", ".yaml", ".json",
+)
+
+WITHHELD_VERDICT = (
+    "neutrality: content check failed. Details are withheld from CI logs; "
+    "AGENTS.md says how a maintainer sees them."
 )
 
 
@@ -82,6 +85,13 @@ def _load_config() -> tuple[re.Pattern[str], tuple[str, ...]]:
             f"error: NEUTRALITY_TERMS must decode to a JSON object, got {type(cfg).__name__}.",
             file=sys.stderr,
         )
+        raise SystemExit(2)
+    # A wrong shape must exit 2, not end in a traceback with a hit's exit code.
+    if not all(
+        isinstance(v, list) and all(isinstance(t, str) for t in v)
+        for v in (cfg.get(k, []) for k in ("substring", "word", "allow_phrases"))
+    ):
+        print("error: NEUTRALITY_TERMS must be a JSON object of string lists.", file=sys.stderr)
         raise SystemExit(2)
     substring = tuple(cfg.get("substring", ()))
     word = tuple(cfg.get("word", ()))
@@ -215,10 +225,9 @@ def _reveal_matches() -> bool:
     reports a verdict to an untrusted contributor, and is visible to a human each
     time.
 
-    THIS ENVIRONMENT VARIABLE IS THE WHOLE SECURITY BOUNDARY. The workflow is the
-    only intended caller: it grants the opt-in only when the run is not
-    ``pull_request_target`` or the head repository equals the base. It reads as a
-    convenience toggle and is not one.
+    THIS ENVIRONMENT VARIABLE IS THE WHOLE SECURITY BOUNDARY. The workflow pins it
+    to "false" on every event; only a maintainer's local run opts in. It reads as
+    a convenience toggle and is not one.
     """
     return os.environ.get("NEUTRALITY_REVEAL", "").strip().lower() in (
         "1", "true", "yes", "on",
@@ -525,6 +534,51 @@ def _run_self_tests() -> None:
             if missing:
                 errors.append(f"tracked-name test failed: files with these names were not scanned: {missing!r}")
 
+    # The CI setting, read from the workflow step that runs the scan: one literal
+    # "false" on every event, and with it a hit prints the verdict and nothing else.
+    workflow = Path(__file__).resolve().parent / "workflows" / "neutrality.yml"
+    text = workflow.read_text(encoding="utf-8")
+    run_line = 'run: python .github/neutrality_scan.py "$SCAN_ROOT"'
+    scan_steps = [step for step in text.split("\n      - ") if run_line in step]
+    # Every non-comment line naming the variable, so no other spelling can override it.
+    settings = [
+        line.strip()
+        for line in text.splitlines()
+        if "NEUTRALITY_REVEAL" in line and not line.lstrip().startswith("#")
+    ]
+    if settings != ['NEUTRALITY_REVEAL: "false"']:
+        errors.append(f'CI-setting test failed: expected one NEUTRALITY_REVEAL: "false", got {settings!r}')
+    if len(scan_steps) != 1 or 'NEUTRALITY_REVEAL: "false"' not in scan_steps[0]:
+        errors.append("CI-setting test failed: the scan step does not set it")
+    saved = {k: os.environ.get(k) for k in ("NEUTRALITY_REVEAL", "NEUTRALITY_TERMS")}
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / f"{secret_term}.md").write_text(f"{secret_term}\n", encoding="utf-8")
+            os.environ["NEUTRALITY_REVEAL"] = "false"
+            for terms, expected in (
+                ({"substring": [secret_term]}, (1, WITHHELD_VERDICT + "\n", "")),
+                (
+                    {"substring": secret_term},
+                    (2, "", "error: NEUTRALITY_TERMS must be a JSON object of string lists.\n"),
+                ),
+            ):
+                os.environ["NEUTRALITY_TERMS"] = json.dumps(terms)
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    try:
+                        rc = main([td])
+                    except SystemExit as exc:
+                        rc = exc.code
+                got = (rc, out.getvalue(), err.getvalue())
+                if got != expected:
+                    errors.append(f"CI-setting test failed: got {got!r}")
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
     if errors:
         print("NEUTRALITY SELF-TEST FAILURES:")
         for e in errors:
@@ -546,12 +600,9 @@ def main(argv: list[str] | None = None) -> int:
     offenders = scan(root, pattern, allow)
     if offenders:
         if not _reveal_matches():
-            # Untrusted run: verdict only. The location count is the same oracle
-            # at lower resolution, so it is withheld too.
-            print(
-                "neutrality: content check failed. Details are withheld on fork "
-                "runs; a maintainer can re-run this gate on a trusted event."
-            )
+            # Verdict only. The location count is the same oracle at lower
+            # resolution, so it is withheld too.
+            print(WITHHELD_VERDICT)
             return 1
         # "location(s)", not "hit(s)": a redacted entry collapses every hit on a
         # line into one entry carrying its own count, so entry count == hit
