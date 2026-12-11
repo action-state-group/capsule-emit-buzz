@@ -534,27 +534,30 @@ def _run_self_tests() -> None:
             if missing:
                 errors.append(f"tracked-name test failed: files with these names were not scanned: {missing!r}")
 
-    # The CI setting, read from the workflow step that runs the scan: one literal
-    # "false" on every event, and with it a hit prints the verdict and nothing else.
+    # The CI setting: the step that runs the scan, matched whole (comments aside),
+    # so the reveal value cannot move, change or hide in another string. With it a
+    # hit prints the verdict and nothing else.
     workflow = Path(__file__).resolve().parent / "workflows" / "neutrality.yml"
-    text = workflow.read_text(encoding="utf-8")
-    run_line = 'run: python .github/neutrality_scan.py "$SCAN_ROOT"'
-
-    def live(block: str) -> list[str]:
-        return [s for s in map(str.strip, block.splitlines()) if not s.startswith("#")]
-
-    scan_steps = [s for s in map(live, text.split("\n      - ")) if run_line in s]
-    prefix = "NEUTRALITY_REVEAL:"
-    in_step = [s for step in scan_steps for s in step if s.startswith(prefix)]
-    # Every non-comment line naming the variable, so no other spelling can override it.
-    anywhere = [s for s in live(text) if "NEUTRALITY_REVEAL" in s]
-    if len(scan_steps) != 1 or in_step != [f'{prefix} "false"'] or anywhere != in_step:
+    live = [
+        line
+        for line in workflow.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    ci_reveal = "false"
+    scan_step = [
+        "      - name: Reserved-vocabulary neutrality scan (term list from secret)",
+        "        env:",
+        "          NEUTRALITY_TERMS: ${{ secrets.NEUTRALITY_TERMS }}",
+        "          SCAN_ROOT: ${{ github.event_name == 'pull_request_target' && 'pr' || '.' }}",
+        f'          NEUTRALITY_REVEAL: "{ci_reveal}"',
+        '        run: python .github/neutrality_scan.py "$SCAN_ROOT"',
+    ]
+    # It is the last step, so the match runs to the end of the file.
+    if live[-len(scan_step):] != scan_step or sum("NEUTRALITY_REVEAL" in line for line in live) != 1:
         errors.append(
-            f'CI-setting test failed: the scan step alone must set {prefix} "false", '
-            f"got {in_step!r} in the step and {anywhere!r} in the file"
+            f'CI-setting test failed: the last step must be the scan with NEUTRALITY_REVEAL: "{ci_reveal}", '
+            "set nowhere else"
         )
-    # What the scan below runs with: the step's own value.
-    ci_reveal = in_step[0].removeprefix(prefix).strip().strip('"') if in_step else ""
     saved = {k: os.environ.get(k) for k in ("NEUTRALITY_REVEAL", "NEUTRALITY_TERMS")}
     try:
         with tempfile.TemporaryDirectory() as td:
